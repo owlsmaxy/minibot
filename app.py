@@ -1,4 +1,8 @@
 import os, sqlite3, csv, io, html, re, secrets, hashlib, smtplib, ssl, hmac
+try:
+    import psycopg
+except ImportError:  # SQLite-only local runs do not require the PostgreSQL driver.
+    psycopg = None
 from pathlib import Path
 from email.message import EmailMessage
 from functools import wraps
@@ -8,9 +12,12 @@ from dotenv import load_dotenv
 from flask import Flask, request, session, redirect, url_for, flash, render_template_string, jsonify, g, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 from authlib.integrations.flask_client import OAuth
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 load_dotenv()
 app = Flask(__name__)
+# Render terminates HTTPS at its proxy; trust only the single proxy hop.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 if APP_ENV == "production" and not SECRET_KEY:
@@ -30,6 +37,11 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
 SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER).strip()
 RESET_CODE_MINUTES = 10
 DB_PATH = os.getenv("DATABASE_PATH", "database/minibot.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if APP_ENV == "production" and not DATABASE_URL:
+    raise RuntimeError("Set DATABASE_URL to the Supabase PostgreSQL Session Pooler connection string in production.")
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
@@ -50,13 +62,44 @@ if GOOGLE_OAUTH_ENABLED:
         client_kwargs={"scope": "openid email profile"},
     )
 
+class HybridRow(dict):
+    """Mapping row that supports both row["column"] and row[0] access."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def hybrid_row(cursor):
+    names = [column.name for column in cursor.description]
+    def make_row(values):
+        return HybridRow(zip(names, values))
+    return make_row
+
+
 def db():
     if "db" not in g:
-        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys=ON")
+        if DATABASE_URL:
+            if psycopg is None:
+                raise RuntimeError("PostgreSQL driver missing. Install psycopg[binary] from requirements.txt.")
+            # Use Supabase's IPv4-compatible Session Pooler URL in DATABASE_URL.
+            g.db = psycopg.connect(DATABASE_URL, row_factory=hybrid_row, connect_timeout=10, sslmode="require")
+        else:
+            Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+            g.db = sqlite3.connect(DB_PATH)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys=ON")
     return g.db
+
+
+def execute(sql, params=()):
+    """Run SQL with portable placeholders and case-insensitive matching."""
+    if DATABASE_URL:
+        sql = sql.replace("COLLATE NOCASE", "")
+        sql = re.sub(r"(?i)(username|email)\s*=\s*\?", r"\1 ILIKE %s", sql)
+        sql = sql.replace("?", "%s")
+        return db().execute(sql, params)
+    return db().execute(sql, params)
 
 @app.teardown_appcontext
 def close_db(error=None):
@@ -65,6 +108,30 @@ def close_db(error=None):
         conn.close()
 
 def init_db():
+    if DATABASE_URL:
+        statements = [
+            "CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL, email TEXT NOT NULL, password_hash TEXT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, google_sub TEXT)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email))",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS conversations(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT DEFAULT 'New chat', created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS messages(id BIGSERIAL PRIMARY KEY, conversation_id BIGINT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, role TEXT CHECK(role IN ('user','assistant')), content TEXT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS memories(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, fact TEXT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS notes(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT, content TEXT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS tasks(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT, due_date TEXT, done INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS settings(user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, provider TEXT DEFAULT 'auto')",
+            "CREATE TABLE IF NOT EXISTS password_resets(id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS auth_rate_limits(action TEXT NOT NULL, ip_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id)",
+            "CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_resets_user ON password_resets(user_id, created_at)",
+        ]
+        conn = db()
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+        return
+
     db().executescript("""
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE, email TEXT UNIQUE COLLATE NOCASE, password_hash TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, title TEXT DEFAULT 'New chat', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -73,17 +140,12 @@ def init_db():
     CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, title TEXT, content TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, title TEXT, due_date TEXT, done INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS settings(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, provider TEXT DEFAULT 'auto');
-    CREATE TABLE IF NOT EXISTS password_resets(
-        id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-        used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
-    );
+    CREATE TABLE IF NOT EXISTS password_resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS auth_rate_limits(action TEXT NOT NULL, ip_hash TEXT NOT NULL, created_at REAL NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
     CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at);
     CREATE INDEX IF NOT EXISTS idx_resets_user ON password_resets(user_id, created_at);
     """)
-    # Additive migration: existing local accounts remain intact.
     columns = {row["name"] for row in db().execute("PRAGMA table_info(users)").fetchall()}
     if "google_sub" not in columns:
         db().execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
@@ -127,7 +189,7 @@ def add_security_headers(response):
 def load_user():
     g.user = None
     if session.get("uid"):
-        g.user = db().execute("SELECT id,username,email FROM users WHERE id=?", (session["uid"],)).fetchone()
+        g.user = execute("SELECT id,username,email FROM users WHERE id=?", (session["uid"],)).fetchone()
 
 BASE = """
 <!DOCTYPE html>
@@ -676,6 +738,25 @@ def render(title, body):
     return render_template_string(BASE, title=title, body=body, csrf_token=token)
 
 def send_reset_email(recipient, code):
+    if RESEND_API_KEY and RESEND_FROM_EMAIL:
+        try:
+            response = HTTP.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "from": RESEND_FROM_EMAIL,
+                    "to": [recipient],
+                    "subject": "MiniBot password reset code",
+                    "text": (f"Your MiniBot password reset code is {code}.\n\n"
+                             f"It expires in {RESET_CODE_MINUTES} minutes. If you did not request this, ignore this email."),
+                },
+                timeout=(5, 12),
+            )
+            response.raise_for_status()
+            return True
+        except requests.RequestException:
+            app.logger.exception("Password reset email delivery through the configured email API failed.")
+            return False
     if not all((SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM)):
         app.logger.error("Password reset email is not configured; SMTP settings are missing.")
         return False
@@ -711,14 +792,43 @@ def rate_limited(action, limit, seconds):
     ip_hash = hashlib.sha256((app.secret_key + ip).encode("utf-8")).hexdigest()
     now = datetime.now(timezone.utc).timestamp()
     conn = db()
-    conn.execute("DELETE FROM auth_rate_limits WHERE created_at < ?", (now - 86400,))
-    count = conn.execute(
+    execute("DELETE FROM auth_rate_limits WHERE created_at < ?", (now - 86400,))
+    count = execute(
         "SELECT COUNT(*) FROM auth_rate_limits WHERE action=? AND ip_hash=? AND created_at>?",
         (action, ip_hash, now - seconds),
     ).fetchone()[0]
-    conn.execute("INSERT INTO auth_rate_limits(action,ip_hash,created_at) VALUES(?,?,?)", (action, ip_hash, now))
+    execute("INSERT INTO auth_rate_limits(action,ip_hash,created_at) VALUES(?,?,?)", (action, ip_hash, now))
     conn.commit()
     return count >= limit
+
+@app.route("/privacy")
+def privacy():
+    body = """
+    <div class="panel"><p class="eyebrow">MINIBOT</p><h1>Privacy notice</h1>
+    <p>MiniBot stores account details, conversations, notes, tasks and saved memories to provide its features. These records are associated with your account.</p>
+    <p>When an AI provider is enabled, the message you submit and relevant recent conversation context or saved memories may be sent to that provider to generate a response. The provider processes that information under its own terms and privacy policy.</p>
+    <p>MiniBot uses Supabase Postgres for persistent application data and may use an email delivery provider for password recovery. Do not submit passwords, payment credentials, government identifiers or other highly sensitive information to the chatbot.</p>
+    <p>You can export conversations and request account deletion from your signed-in workspace. Deletion removes your account and associated application records from the database, subject to technical backup retention by the hosting provider.</p>
+    <p>MiniBot is an independent project. Contact the site operator through the contact address published with the service for privacy requests.</p>
+    <p class="muted">This notice is a starter disclosure, not legal advice. The operator must add a real contact address and confirm the final provider list before public release.</p>
+    <a class="btn2" href="/login">Back</a></div>
+    """
+    return render("Privacy", body)
+
+
+@app.route("/terms")
+def terms():
+    body = """
+    <div class="panel"><p class="eyebrow">MINIBOT</p><h1>Terms of use</h1>
+    <p>Use MiniBot lawfully and do not attempt to access another person's account, disrupt the service, abuse its AI providers or submit malicious content.</p>
+    <p>AI-generated responses can be inaccurate, incomplete or outdated. Verify important information independently. MiniBot is not a substitute for professional medical, legal, financial or safety advice.</p>
+    <p>The service is provided on an experimental, free-pilot basis and may be unavailable, changed or discontinued. Do not rely on it as the sole copy of important information.</p>
+    <p>You are responsible for the content you submit and for keeping your account credentials secure. The operator may restrict accounts or requests that abuse the service.</p>
+    <p class="muted">These starter terms require review and completion by the operator before public release, including operator identity, contact details and applicable governing law.</p>
+    <a class="btn2" href="/login">Back</a></div>
+    """
+    return render("Terms", body)
+
 
 @app.route("/")
 def index():
@@ -737,11 +847,15 @@ def register():
             flash("Use a username of 3–40 characters, a valid email and a password of at least 10 characters.")
         else:
             try:
-                cur=db().execute("INSERT INTO users(username,email,password_hash) VALUES(?,?,?)",(username,email,generate_password_hash(password)))
-                db().execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')",(cur.lastrowid,))
-                db().commit();session.clear();session["uid"]=cur.lastrowid
+                cur=execute("INSERT INTO users(username,email,password_hash) VALUES(?,?,?) RETURNING id",(username,email,generate_password_hash(password)))
+                user_id=cur.fetchone()["id"]
+                execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')",(user_id,))
+                db().commit();session.clear();session["uid"]=user_id
                 return redirect("/dashboard")
-            except sqlite3.IntegrityError:
+            except Exception as exc:
+                is_integrity_error = isinstance(exc, sqlite3.IntegrityError) or (psycopg is not None and isinstance(exc, psycopg.IntegrityError))
+                if not is_integrity_error:
+                    raise
                 flash("That username or email is already registered.")
     body = """
         <div class="panel">
@@ -791,7 +905,7 @@ def login():
             flash("Too many sign-in attempts. Please wait 15 minutes before trying again.")
             return redirect(url_for("login"))
         identity=request.form.get("identity","").strip()
-        user=db().execute("SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE",(identity,identity)).fetchone()
+        user=execute("SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE",(identity,identity)).fetchone()
         if user and user["password_hash"] and check_password_hash(user["password_hash"],request.form.get("password","")):
             session.clear();session["uid"]=user["id"];session.permanent=True;csrf_value();return redirect("/dashboard")
         flash("Incorrect email/username or password. If you do not have an account, please register.")
@@ -827,10 +941,9 @@ def login():
          <p class="muted"><a href="/forgot-password">Forgot password?</a></p>
          <p class="muted">
           New here?
-          <a href="/register">
-           Create account
-          </a>
+          <a href="/register">Create account</a>
          </p>
+         <p class="muted"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
         </div>
     """
     return render("Login",body)
@@ -867,26 +980,26 @@ def google_callback():
         return redirect(url_for("login"))
 
     conn = db()
-    user = conn.execute("SELECT * FROM users WHERE google_sub=?", (google_sub,)).fetchone()
+    user = execute("SELECT * FROM users WHERE google_sub=?", (google_sub,)).fetchone()
     if user is None:
         # Link only after Google confirms ownership of this email address.
-        user = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+        user = execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
         if user:
-            conn.execute("UPDATE users SET google_sub=? WHERE id=?", (google_sub, user["id"]))
+            execute("UPDATE users SET google_sub=? WHERE id=?", (google_sub, user["id"]))
         else:
             base = re.sub(r"[^a-zA-Z0-9_.-]", "", display_name.replace(" ", "_"))[:30] or "google_user"
             username = base
             suffix = 1
-            while conn.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+            while execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
                 suffix += 1
                 username = f"{base[:34]}_{suffix}"
-            cur = conn.execute(
-                "INSERT INTO users(username,email,password_hash,google_sub) VALUES(?,?,NULL,?)",
+            cur = execute(
+                "INSERT INTO users(username,email,password_hash,google_sub) VALUES(?,?,NULL,?) RETURNING id",
                 (username, email, google_sub),
             )
-            user_id = cur.lastrowid
-            conn.execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')", (user_id,))
-            user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            user_id = cur.fetchone()["id"]
+            execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')", (user_id,))
+            user = execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         conn.commit()
 
     session.clear()
@@ -908,14 +1021,14 @@ def forgot_password():
             flash("Please wait before requesting another reset code.")
             return redirect(url_for("forgot_password"))
         email = request.form.get("email", "").strip().lower()
-        user = db().execute("SELECT id,email FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+        user = execute("SELECT id,email FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
         # Same response for existing and non-existing accounts prevents email discovery.
         if user:
             code = f"{secrets.randbelow(1000000):06d}"
             now = datetime.now(timezone.utc)
             expires = (now + timedelta(minutes=RESET_CODE_MINUTES)).isoformat()
-            db().execute("UPDATE password_resets SET used=1 WHERE user_id=? AND used=0", (user["id"],))
-            db().execute(
+            execute("UPDATE password_resets SET used=1 WHERE user_id=? AND used=0", (user["id"],))
+            execute(
                 "INSERT INTO password_resets(user_id,code_hash,expires_at,created_at) VALUES(?,?,?,?)",
                 (user["id"], generate_password_hash(code), expires, now.isoformat()),
             )
@@ -946,8 +1059,8 @@ def reset_password():
         if len(password) < 10 or password != confirm:
             flash("Use a password of at least 10 characters and make sure both entries match.")
             return redirect(url_for("reset_password", email=email))
-        user = db().execute("SELECT id FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-        reset = db().execute(
+        user = execute("SELECT id FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+        reset = execute(
             "SELECT * FROM password_resets WHERE user_id=? AND used=0 ORDER BY id DESC LIMIT 1",
             (user["id"],),
         ).fetchone() if user else None
@@ -960,12 +1073,12 @@ def reset_password():
                 valid = False
         if not valid:
             if reset:
-                db().execute("UPDATE password_resets SET attempts=attempts+1 WHERE id=?", (reset["id"],))
+                execute("UPDATE password_resets SET attempts=attempts+1 WHERE id=?", (reset["id"],))
                 db().commit()
             flash("That reset code is invalid or expired. Request a new code and try again.")
             return redirect(url_for("reset_password", email=email))
-        db().execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(password), user["id"]))
-        db().execute("UPDATE password_resets SET used=1 WHERE user_id=?", (user["id"],))
+        execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(password), user["id"]))
+        execute("UPDATE password_resets SET used=1 WHERE user_id=?", (user["id"],))
         db().commit()
         session.clear()
         flash("Your password has been reset. Please sign in with your new password.")
@@ -988,10 +1101,10 @@ def reset_password():
 def dashboard():
     uid=session["uid"]
     counts=[
-      db().execute("SELECT COUNT(*) FROM conversations WHERE user_id=?",(uid,)).fetchone()[0],
-      db().execute("SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=?",(uid,)).fetchone()[0],
-      db().execute("SELECT COUNT(*) FROM notes WHERE user_id=?",(uid,)).fetchone()[0],
-      db().execute("SELECT COUNT(*) FROM tasks WHERE user_id=? AND done=0",(uid,)).fetchone()[0]]
+      execute("SELECT COUNT(*) FROM conversations WHERE user_id=?",(uid,)).fetchone()[0],
+      execute("SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=?",(uid,)).fetchone()[0],
+      execute("SELECT COUNT(*) FROM notes WHERE user_id=?",(uid,)).fetchone()[0],
+      execute("SELECT COUNT(*) FROM tasks WHERE user_id=? AND done=0",(uid,)).fetchone()[0]]
     labels=["CONVERSATIONS","MESSAGES","NOTES","OPEN TASKS"]
     stats = f"""
         {"".join(f"""<div class="stat">
@@ -1031,7 +1144,7 @@ def dashboard():
     return render("Dashboard",body)
 
 def owned_chat(cid):
-    return db().execute("SELECT * FROM conversations WHERE id=? AND user_id=?",(cid,session["uid"])).fetchone()
+    return execute("SELECT * FROM conversations WHERE id=? AND user_id=?",(cid,session["uid"])).fetchone()
 
 @app.route("/chat")
 @login_required
@@ -1039,10 +1152,10 @@ def chat():
     cid=request.args.get("id",type=int)
     conv=owned_chat(cid) if cid else None
     if not conv:
-        cur=db().execute("INSERT INTO conversations(user_id,title) VALUES(?,'New chat')",(session["uid"],));db().commit()
-        return redirect(url_for("chat",id=cur.lastrowid))
-    chats=db().execute("SELECT * FROM conversations WHERE user_id=? ORDER BY updated_at DESC",(session["uid"],)).fetchall()
-    msgs=db().execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY id",(cid,)).fetchall()
+        cur=execute("INSERT INTO conversations(user_id,title) VALUES(?,'New chat') RETURNING id",(session["uid"],));new_id=cur.fetchone()["id"];db().commit()
+        return redirect(url_for("chat",id=new_id))
+    chats=execute("SELECT * FROM conversations WHERE user_id=? ORDER BY updated_at DESC",(session["uid"],)).fetchall()
+    msgs=execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY id",(cid,)).fetchall()
     links = f"""
         {"".join(f"""<a href="/chat?id={c["id"]}">
  {html.escape(c["title"])}
@@ -1109,7 +1222,7 @@ def chat():
     return render("Chat",body)
 
 def memories(uid):
-    return db().execute("SELECT * FROM memories WHERE user_id=? ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
+    return execute("SELECT * FROM memories WHERE user_id=? ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
 
 def generate_reply(message, history, provider):
     facts = memories(session["uid"])
@@ -1271,32 +1384,34 @@ def generate_reply(message, history, provider):
 @app.route("/api/chat",methods=["POST"])
 @login_required
 def api_chat():
+    if rate_limited("chat", 20, 60):
+        return jsonify(error="Too many messages in a short period. Please wait a minute and try again."), 429
     data=request.get_json(silent=True) or {}
     message=(data.get("message") or "").strip()
     cid=data.get("conversation_id")
     if not message or len(message)>5000: return jsonify(error="Message must be 1–5000 characters."),400
     conv=owned_chat(cid) if cid else None
     if not conv:
-        cur=db().execute("INSERT INTO conversations(user_id,title) VALUES(?,?)",(session["uid"],message[:45]));cid=cur.lastrowid;db().commit()
-    history=[dict(x) for x in db().execute("SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id",(cid,)).fetchall()]
-    db().execute("INSERT INTO messages(conversation_id,role,content) VALUES(?,'user',?)",(cid,message));db().commit()
+        cur=execute("INSERT INTO conversations(user_id,title) VALUES(?,?) RETURNING id",(session["uid"],message[:45]));cid=cur.fetchone()["id"];db().commit()
+    history=[dict(x) for x in execute("SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id",(cid,)).fetchall()]
+    execute("INSERT INTO messages(conversation_id,role,content) VALUES(?,'user',?)",(cid,message));db().commit()
     if message.lower().startswith("remember that "):
         fact=message[14:].strip()
         if fact:
-            db().execute("INSERT INTO memories(user_id,fact) VALUES(?,?)",(session["uid"],fact));db().commit()
+            execute("INSERT INTO memories(user_id,fact) VALUES(?,?)",(session["uid"],fact));db().commit()
             answer="Saved to your memory: "+fact;source="MiniBot memory"
         else: answer="Tell me what you want me to remember.";source="MiniBot"
     else:
-        setting=db().execute("SELECT provider FROM settings WHERE user_id=?",(session["uid"],)).fetchone()
+        setting=execute("SELECT provider FROM settings WHERE user_id=?",(session["uid"],)).fetchone()
         answer,source=generate_reply(message,history,setting["provider"] if setting else "auto")
-    db().execute("INSERT INTO messages(conversation_id,role,content) VALUES(?,'assistant',?)",(cid,answer))
-    db().execute("UPDATE conversations SET updated_at=CURRENT_TIMESTAMP WHERE id=?",(cid,));db().commit()
+    execute("INSERT INTO messages(conversation_id,role,content) VALUES(?,'assistant',?)",(cid,answer))
+    execute("UPDATE conversations SET updated_at=CURRENT_TIMESTAMP WHERE id=?",(cid,));db().commit()
     return jsonify(reply=answer,provider=source,conversation_id=cid)
 
 @app.route("/history")
 @login_required
 def history():
-    rows=db().execute("SELECT * FROM conversations WHERE user_id=? ORDER BY updated_at DESC",(session["uid"],)).fetchall()
+    rows=execute("SELECT * FROM conversations WHERE user_id=? ORDER BY updated_at DESC",(session["uid"],)).fetchall()
     body = f"""
         <h1>
          Conversation history
@@ -1328,16 +1443,16 @@ def history():
 @app.route("/history/delete/<int:cid>",methods=["POST"])
 @login_required
 def delete_chat(cid):
-    db().execute("DELETE FROM conversations WHERE id=? AND user_id=?",(cid,session["uid"]));db().commit();return redirect("/history")
+    execute("DELETE FROM conversations WHERE id=? AND user_id=?",(cid,session["uid"]));db().commit();return redirect("/history")
 
 @app.route("/notes",methods=["GET","POST"])
 @login_required
 def notes():
     if request.method=="POST":
         title=request.form.get("title","").strip();content=request.form.get("content","").strip()
-        if title: db().execute("INSERT INTO notes(user_id,title,content) VALUES(?,?,?)",(session["uid"],title,content));db().commit()
+        if title: execute("INSERT INTO notes(user_id,title,content) VALUES(?,?,?)",(session["uid"],title,content));db().commit()
         return redirect("/notes")
-    rows=db().execute("SELECT * FROM notes WHERE user_id=? ORDER BY id DESC",(session["uid"],)).fetchall()
+    rows=execute("SELECT * FROM notes WHERE user_id=? ORDER BY id DESC",(session["uid"],)).fetchall()
     cards = f"""
         {"".join(f"""<div class="note">
  <b>
@@ -1381,16 +1496,16 @@ def notes():
 @app.route("/notes/delete/<int:nid>",methods=["POST"])
 @login_required
 def delete_note(nid):
-    db().execute("DELETE FROM notes WHERE id=? AND user_id=?",(nid,session["uid"]));db().commit();return redirect("/notes")
+    execute("DELETE FROM notes WHERE id=? AND user_id=?",(nid,session["uid"]));db().commit();return redirect("/notes")
 
 @app.route("/tasks",methods=["GET","POST"])
 @login_required
 def tasks():
     if request.method=="POST":
         title=request.form.get("title","").strip();due=request.form.get("due_date") or None
-        if title: db().execute("INSERT INTO tasks(user_id,title,due_date) VALUES(?,?,?)",(session["uid"],title,due));db().commit()
+        if title: execute("INSERT INTO tasks(user_id,title,due_date) VALUES(?,?,?)",(session["uid"],title,due));db().commit()
         return redirect("/tasks")
-    rows=db().execute("SELECT * FROM tasks WHERE user_id=? ORDER BY done,id DESC",(session["uid"],)).fetchall()
+    rows=execute("SELECT * FROM tasks WHERE user_id=? ORDER BY done,id DESC",(session["uid"],)).fetchall()
     items = f"""
         {"".join(f"""<div class="row">
  <div class="{"done" if t["done"] else ""}">
@@ -1439,19 +1554,19 @@ def tasks():
 @app.route("/tasks/toggle/<int:tid>",methods=["POST"])
 @login_required
 def toggle_task(tid):
-    db().execute("UPDATE tasks SET done=1-done WHERE id=? AND user_id=?",(tid,session["uid"]));db().commit();return redirect("/tasks")
+    execute("UPDATE tasks SET done=1-done WHERE id=? AND user_id=?",(tid,session["uid"]));db().commit();return redirect("/tasks")
 
 @app.route("/tasks/delete/<int:tid>",methods=["POST"])
 @login_required
 def delete_task(tid):
-    db().execute("DELETE FROM tasks WHERE id=? AND user_id=?",(tid,session["uid"]));db().commit();return redirect("/tasks")
+    execute("DELETE FROM tasks WHERE id=? AND user_id=?",(tid,session["uid"]));db().commit();return redirect("/tasks")
 
 @app.route("/memory",methods=["GET","POST"])
 @login_required
 def memory():
     if request.method=="POST":
         fact=request.form.get("fact","").strip()
-        if fact: db().execute("INSERT INTO memories(user_id,fact) VALUES(?,?)",(session["uid"],fact));db().commit()
+        if fact: execute("INSERT INTO memories(user_id,fact) VALUES(?,?)",(session["uid"],fact));db().commit()
         return redirect("/memory")
     rows=memories(session["uid"])
     items = f"""
@@ -1494,7 +1609,20 @@ def memory():
 @app.route("/memory/delete/<int:mid>",methods=["POST"])
 @login_required
 def delete_memory(mid):
-    db().execute("DELETE FROM memories WHERE id=? AND user_id=?",(mid,session["uid"]));db().commit();return redirect("/memory")
+    execute("DELETE FROM memories WHERE id=? AND user_id=?",(mid,session["uid"]));db().commit();return redirect("/memory")
+
+@app.route("/account/delete", methods=["POST"])
+@login_required
+def delete_account():
+    if request.form.get("confirm_delete", "").strip() != "DELETE":
+        flash("Type DELETE exactly to confirm account deletion.")
+        return redirect(url_for("settings"))
+    execute("DELETE FROM users WHERE id=?", (session["uid"],))
+    db().commit()
+    session.clear()
+    flash("Your MiniBot account and associated application data have been deleted.")
+    return redirect(url_for("login"))
+
 
 @app.route("/settings",methods=["GET","POST"])
 @login_required
@@ -1502,9 +1630,9 @@ def settings():
     if request.method=="POST":
         provider=request.form.get("provider","auto")
         if provider not in ("auto","gemini","ollama","offline"): provider="auto"
-        db().execute("INSERT INTO settings(user_id,provider) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET provider=excluded.provider",(session["uid"],provider));db().commit()
+        execute("INSERT INTO settings(user_id,provider) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET provider=excluded.provider",(session["uid"],provider));db().commit()
         flash("Provider preference saved.")
-    row=db().execute("SELECT provider FROM settings WHERE user_id=?",(session["uid"],)).fetchone()
+    row=execute("SELECT provider FROM settings WHERE user_id=?",(session["uid"],)).fetchone()
     current=row["provider"] if row else "auto"
     choices=[("auto","Auto: Gemini → Ollama → offline"),("gemini","Gemini API only"),("ollama","Local Ollama only"),("offline","Basic offline mode")]
     opts = f"""
@@ -1535,14 +1663,23 @@ def settings():
           Gemini has quotas and provider data-handling terms. Ollama runs locally and requires a downloaded model.
          </p>
         </div>
+        <div class="panel form" style="margin-top:15px">
+         <h2>Delete account</h2>
+         <p class="muted">This permanently deletes your account, conversations, notes, tasks and saved memories. Export anything you need first.</p>
+         <form action="/account/delete" method="post" onsubmit="return confirm('Permanently delete your MiniBot account and data?')">
+          <label>Type DELETE to confirm</label><input name="confirm_delete" required autocomplete="off" />
+          <button class="danger">Delete my account</button>
+         </form>
+        </div>
+        <p class="muted"><a href="/privacy">Privacy notice</a> · <a href="/terms">Terms of use</a></p>
     """
     return render("Settings",body)
 
 @app.route("/export")
 @login_required
 def export():
-    rows=db().execute("SELECT c.title,m.role,m.content,m.created_at FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=? ORDER BY c.id,m.id",(session["uid"],)).fetchall()
-    out=io.StringIO();writer=csv.writer(out);writer.writerow(["Conversation","Role","Message","Created"]);writer.writerows([tuple(r) for r in rows])
+    rows=execute("SELECT c.title,m.role,m.content,m.created_at FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=? ORDER BY c.id,m.id",(session["uid"],)).fetchall()
+    out=io.StringIO();writer=csv.writer(out);writer.writerow(["Conversation","Role","Message","Created"]);writer.writerows([tuple(r.values()) if isinstance(r, HybridRow) else tuple(r) for r in rows])
     return Response("\\ufeff"+out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=minibot_conversations.csv"})
 
 if __name__=="__main__":
