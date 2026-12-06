@@ -22,12 +22,14 @@ APP_ENV = os.getenv("APP_ENV", "development").lower()
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 if APP_ENV == "production" and not SECRET_KEY:
     raise RuntimeError("Set a strong SECRET_KEY in your hosting environment before production deployment.")
+if not SECRET_KEY:
+    app.logger.warning("SECRET_KEY is not set; using a temporary key so sessions will reset on restart.")
 app.secret_key = SECRET_KEY or secrets.token_hex(32)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(APP_ENV == "production"),
-    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     MAX_CONTENT_LENGTH=2 * 1024 * 1024,
 )
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
@@ -38,12 +40,16 @@ SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER).strip()
 RESET_CODE_MINUTES = 10
 DB_PATH = os.getenv("DATABASE_PATH", "database/minibot.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 if APP_ENV == "production" and not DATABASE_URL:
-    raise RuntimeError("Set DATABASE_URL to the Supabase PostgreSQL Session Pooler connection string in production.")
+    raise RuntimeError(
+        "DATABASE_URL is missing in production. Set DATABASE_URL to your Supabase or Neon PostgreSQL connection string."
+    )
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:1b")
 HTTP = requests.Session()  # Reuse HTTPS connections to reduce connection setup overhead.
@@ -61,6 +67,8 @@ if GOOGLE_OAUTH_ENABLED:
         server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
         client_kwargs={"scope": "openid email profile"},
     )
+else:
+    app.logger.info("Google OAuth is disabled until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set.")
 
 class HybridRow(dict):
     """Mapping row that supports both row["column"] and row[0] access."""
@@ -82,8 +90,10 @@ def db():
         if DATABASE_URL:
             if psycopg is None:
                 raise RuntimeError("PostgreSQL driver missing. Install psycopg[binary] from requirements.txt.")
-            # Use Supabase's IPv4-compatible Session Pooler URL in DATABASE_URL.
-            g.db = psycopg.connect(DATABASE_URL, row_factory=hybrid_row, connect_timeout=10, sslmode="require")
+            connect_kwargs = {"row_factory": hybrid_row, "connect_timeout": 10}
+            if "sslmode=" not in DATABASE_URL:
+                connect_kwargs["sslmode"] = "require"
+            g.db = psycopg.connect(DATABASE_URL, **connect_kwargs)
         else:
             Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
             g.db = sqlite3.connect(DB_PATH)
@@ -93,10 +103,10 @@ def db():
 
 
 def execute(sql, params=()):
-    """Run SQL with portable placeholders and case-insensitive matching."""
+    """Run SQL with portable placeholders and exact case-insensitive matching."""
     if DATABASE_URL:
         sql = sql.replace("COLLATE NOCASE", "")
-        sql = re.sub(r"(?i)(username|email)\s*=\s*\?", r"\1 ILIKE %s", sql)
+        sql = re.sub(r"(?i)\b(username|email)\s*=\s*\?", r"LOWER(\1) = LOWER(%s)", sql)
         sql = sql.replace("?", "%s")
         return db().execute(sql, params)
     return db().execute(sql, params)
@@ -153,12 +163,19 @@ def init_db():
     db().commit()
 
 with app.app_context():
-    init_db()
+    try:
+        init_db()
+    except Exception:
+        app.logger.exception("Database initialization failed on startup.")
+        raise
 
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("uid"):
+        if not session.get("uid") or g.user is None:
+            session.pop("uid", None)
+            if request.path.startswith("/api/") or request.is_json:
+                return jsonify(error="Your session expired. Please sign in again."), 401
             return redirect(url_for("login"))
         return fn(*args, **kwargs)
     return wrapper
@@ -180,7 +197,7 @@ def add_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
     if APP_ENV == "production":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
@@ -190,6 +207,8 @@ def load_user():
     g.user = None
     if session.get("uid"):
         g.user = execute("SELECT id,username,email FROM users WHERE id=?", (session["uid"],)).fetchone()
+        if g.user is None:
+            session.pop("uid", None)
 
 BASE = """
 <!DOCTYPE html>
@@ -436,8 +455,18 @@ label {
 .flash {
     padding: 12px;
     background: var(--panel2);
+    border: 1px solid #2b4c75;
     border-radius: 8px;
-    margin: 10px 0
+    margin: 10px 0;
+    color: #ffd3da
+}
+
+.auth-box {
+    width: min(420px,100%)
+}
+
+.auth-box .flash {
+    margin: 0 0 12px
 }
 
 .chatwrap {
@@ -516,14 +545,59 @@ label {
 
 .composer {
     display: flex;
+    align-items: flex-end;
     gap: 8px;
     padding: 12px;
     border-top: 1px solid var(--line)
 }
 
 .composer textarea {
+    flex: 1;
+    min-width: 0;
     margin: 0;
     resize: vertical
+}
+
+.mic-btn {
+    min-width: 44px;
+    min-height: 44px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0 12px;
+    background: var(--panel2);
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-shrink: 0
+}
+
+.mic-btn:hover {
+    border-color: var(--blue)
+}
+
+.mic-btn.listening {
+    background: rgba(255,113,133,0.18);
+    border-color: var(--red);
+    color: #ffd3da;
+    animation: mic-pulse 1.2s ease-in-out infinite
+}
+
+@keyframes mic-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255,113,133,0.45) }
+    50% { box-shadow: 0 0 0 6px rgba(255,113,133,0) }
+}
+
+.mic-status {
+    font-size: 12px;
+    color: var(--cyan);
+    padding: 0 12px 4px;
+    min-height: 18px
+}
+
+.mic-status.error {
+    color: var(--red)
 }
 
 .auth {
@@ -534,7 +608,7 @@ label {
 }
 
 .auth .panel {
-    width: min(420px,100%);
+    width: 100%;
     padding: 30px
 }
 
@@ -578,6 +652,15 @@ label {
 }
 
 .userbox {
+    grid-column: 1/-1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 4px;
+    padding-top: 10px
+}
+
+.userbox br {
     display: none
 }
 
@@ -662,12 +745,89 @@ label {
   </div>
   {% else %}
   <div class="auth">
-   {{body|safe}}
+   <div class="auth-box">
+    {% for category,message in get_flashed_messages(with_categories=true) %}
+    <div class="flash">
+     {{message}}
+    </div>
+    {% endfor %}
+    {{body|safe}}
+   </div>
   </div>
   {% endif %}
   <script>
    const form=document.getElementById('chat-form');
 if(form){const input=document.getElementById('chat-input'),box=document.getElementById('messages'),cid=Number(box.dataset.cid);
+const micBtn=document.getElementById('mic-btn'),micStatus=document.getElementById('mic-status');
+let stopMic=()=>{};
+if(micBtn){
+const SpeechRecognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+let recognition=null,isListening=false,baseText='';
+function setMicState(listening,msg,isError){
+isListening=listening;
+micBtn.classList.toggle('listening',listening);
+micBtn.setAttribute('aria-pressed',listening?'true':'false');
+micBtn.setAttribute('aria-label',listening?'Stop voice input':'Start voice input');
+const lbl=micBtn.querySelector('.mic-label');
+if(lbl)lbl.textContent=listening?'Stop':'';
+if(micStatus){
+micStatus.textContent=msg||'';
+micStatus.classList.toggle('error',Boolean(isError));
+}
+}
+stopMic=()=>{if(isListening&&recognition){try{recognition.stop()}catch(_){}}};
+if(!SpeechRecognition){
+micBtn.addEventListener('click',()=>{
+setMicState(false,'Voice input is not supported in this browser. Try Google Chrome on mobile or desktop.',true);
+});
+}else{
+micBtn.addEventListener('click',()=>{
+if(isListening&&recognition){recognition.stop();return}
+if(!window.isSecureContext){
+setMicState(false,'Microphone access requires HTTPS (or localhost).',true);
+return;
+}
+recognition=new SpeechRecognition();
+recognition.lang=navigator.language||'en-US';
+recognition.continuous=false;
+recognition.interimResults=true;
+recognition.maxAlternatives=1;
+baseText=input.value;
+if(baseText&&!/\\s$/.test(baseText))baseText+=' ';
+recognition.onstart=()=>setMicState(true,'Listening... speak now, tap Stop when done.',false);
+recognition.onresult=event=>{
+let transcript='';
+for(let i=0;i<event.results.length;i++){transcript+=event.results[i][0].transcript}
+input.value=baseText+transcript;
+input.scrollTop=input.scrollHeight;
+};
+recognition.onerror=event=>{
+let msg='Could not capture speech. Please try again.';
+if(event.error==='not-allowed'||event.error==='service-not-allowed'){
+msg='Microphone permission denied. Allow microphone access in browser settings and try again.';
+}else if(event.error==='no-speech'){
+msg='No speech heard. Tap the mic and try speaking again.';
+}else if(event.error==='audio-capture'){
+msg='No microphone was found on this device.';
+}else if(event.error==='network'){
+msg='Voice recognition needs an internet connection in Chrome.';
+}else if(event.error==='aborted'){
+setMicState(false,'',false);
+return;
+}
+setMicState(false,msg,true);
+};
+recognition.onend=()=>{
+if(isListening){
+setMicState(false,input.value.trim()?'Speech added. Edit or press Send.':'',false);
+}
+recognition=null;
+input.focus();
+};
+try{recognition.start()}catch(_){setMicState(false,'Could not start microphone. Please try again.',true)}
+});
+}
+}
 function add(role,text){let wrap=document.createElement('div');
 wrap.className='msg '+role;
 let who=document.createElement('div');
@@ -681,6 +841,7 @@ box.append(wrap);
 box.scrollTop=box.scrollHeight;
 return bubble}
 async function send(text){if(!text.trim())return;
+stopMic();
 add('user',text);
 input.value='';
 input.disabled=true;
@@ -691,7 +852,7 @@ if(!r.ok)throw Error(d.error||'Request failed');
 wait.textContent=d.reply;
 let s=document.createElement('small');
 s.textContent='Source: '+d.provider;
-wait.append(s)}catch(e){wait.textContent='MiniBot could not complete that request. Please try again.'}finally{input.disabled=false;
+wait.append(s)}catch(e){wait.textContent=e&&e.message?e.message:'MiniBot could not complete that request. Please try again.'}finally{input.disabled=false;
 input.focus()}}
 form.addEventListener('submit',e=>{e.preventDefault();
 send(input.value)});
@@ -832,10 +993,12 @@ def terms():
 
 @app.route("/")
 def index():
-    return redirect("/dashboard" if session.get("uid") else "/login")
+    return redirect("/dashboard" if (session.get("uid") and g.user) else "/login")
 
 @app.route("/register", methods=["GET","POST"])
 def register():
+    if g.user:
+        return redirect("/dashboard")
     if request.method=="POST":
         if rate_limited("register", 5, 3600):
             flash("Too many registration attempts. Please wait and try again.")
@@ -850,9 +1013,10 @@ def register():
                 cur=execute("INSERT INTO users(username,email,password_hash) VALUES(?,?,?) RETURNING id",(username,email,generate_password_hash(password)))
                 user_id=cur.fetchone()["id"]
                 execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')",(user_id,))
-                db().commit();session.clear();session["uid"]=user_id
+                db().commit();session.clear();session["uid"]=user_id;session.permanent=True;csrf_value()
                 return redirect("/dashboard")
             except Exception as exc:
+                db().rollback()
                 is_integrity_error = isinstance(exc, sqlite3.IntegrityError) or (psycopg is not None and isinstance(exc, psycopg.IntegrityError))
                 if not is_integrity_error:
                     raise
@@ -888,6 +1052,8 @@ def register():
            Create account
           </button>
          </form>
+         <div class="auth-divider">or</div>
+         <a class="google-btn" href="/auth/google">Continue with Google</a>
          <p class="muted">
           Already registered?
           <a href="/login">
@@ -900,6 +1066,8 @@ def register():
 
 @app.route("/login",methods=["GET","POST"])
 def login():
+    if g.user:
+        return redirect("/dashboard")
     if request.method=="POST":
         if rate_limited("login", 10, 900):
             flash("Too many sign-in attempts. Please wait 15 minutes before trying again.")
@@ -952,23 +1120,39 @@ def login():
 @app.route("/auth/google")
 def google_login():
     if not GOOGLE_OAUTH_ENABLED:
-        flash("Google sign-in is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET first.")
+        app.logger.warning("Google login requested, but GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured.")
+        flash("Google sign-in is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your environment settings.")
         return redirect(url_for("login"))
-    redirect_uri = url_for("google_callback", _external=True)
-    return oauth.google.authorize_redirect(redirect_uri)
+    scheme = "https" if APP_ENV == "production" else request.scheme
+    redirect_uri = url_for("google_callback", _external=True, _scheme=scheme)
+    try:
+        return oauth.google.authorize_redirect(redirect_uri)
+    except Exception:
+        app.logger.exception("Failed to start Google OAuth flow (redirect_uri=%s).", redirect_uri)
+        flash("Could not connect to Google sign-in right now. Please try again.")
+        return redirect(url_for("login"))
 
 
 @app.route("/auth/google/callback")
 def google_callback():
     if not GOOGLE_OAUTH_ENABLED:
-        flash("Google sign-in is not configured.")
+        app.logger.warning("Google callback hit, but GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured.")
+        flash("Google sign-in is not configured yet.")
+        return redirect(url_for("login"))
+    oauth_error = request.args.get("error")
+    if oauth_error:
+        app.logger.warning("Google OAuth returned error=%s description=%s", oauth_error, request.args.get("error_description"))
+        if oauth_error == "access_denied":
+            flash("Google sign-in was cancelled.")
+        else:
+            flash("Google sign-in failed. Please try again.")
         return redirect(url_for("login"))
     try:
         token = oauth.google.authorize_access_token()
         info = token.get("userinfo") or oauth.google.userinfo()
     except Exception:
-        app.logger.exception("Google OAuth sign-in failed.")
-        flash("Google sign-in could not be completed. Please try again.")
+        app.logger.exception("Google OAuth token exchange or userinfo lookup failed.")
+        flash("Google sign-in could not be completed. Check your Google OAuth settings and try again.")
         return redirect(url_for("login"))
 
     google_sub = (info.get("sub") or "").strip()
@@ -976,31 +1160,40 @@ def google_callback():
     email_verified = info.get("email_verified") is True
     display_name = (info.get("name") or email.split("@")[0] or "Google User").strip()
     if not google_sub or not email or not email_verified:
+        app.logger.warning("Google OAuth missing verified email/sub (has_sub=%s, has_email=%s, verified=%s).", bool(google_sub), bool(email), email_verified)
         flash("Google did not provide a verified email address. Use email and password instead.")
         return redirect(url_for("login"))
 
     conn = db()
-    user = execute("SELECT * FROM users WHERE google_sub=?", (google_sub,)).fetchone()
-    if user is None:
-        # Link only after Google confirms ownership of this email address.
-        user = execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-        if user:
-            execute("UPDATE users SET google_sub=? WHERE id=?", (google_sub, user["id"]))
-        else:
-            base = re.sub(r"[^a-zA-Z0-9_.-]", "", display_name.replace(" ", "_"))[:30] or "google_user"
-            username = base
-            suffix = 1
-            while execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
-                suffix += 1
-                username = f"{base[:34]}_{suffix}"
-            cur = execute(
-                "INSERT INTO users(username,email,password_hash,google_sub) VALUES(?,?,NULL,?) RETURNING id",
-                (username, email, google_sub),
-            )
-            user_id = cur.fetchone()["id"]
-            execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')", (user_id,))
-            user = execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        conn.commit()
+    try:
+        user = execute("SELECT * FROM users WHERE google_sub=?", (google_sub,)).fetchone()
+        if user is None:
+            # Link only after Google confirms ownership of this email address.
+            user = execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+            if user:
+                execute("UPDATE users SET google_sub=? WHERE id=?", (google_sub, user["id"]))
+            else:
+                base = re.sub(r"[^a-zA-Z0-9_.-]", "", display_name.replace(" ", "_"))[:30] or "google_user"
+                if len(base) < 3:
+                    base = f"{base}_user"
+                username = base
+                suffix = 1
+                while execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+                    suffix += 1
+                    username = f"{base[:34]}_{suffix}"
+                cur = execute(
+                    "INSERT INTO users(username,email,password_hash,google_sub) VALUES(?,?,NULL,?) RETURNING id",
+                    (username, email, google_sub),
+                )
+                user_id = cur.fetchone()["id"]
+                execute("INSERT INTO settings(user_id,provider) VALUES(?,'auto')", (user_id,))
+                user = execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Database error while signing in Google user.")
+        flash("Could not finish creating or loading your account. Please try again.")
+        return redirect(url_for("login"))
 
     session.clear()
     session["uid"] = user["id"]
@@ -1161,17 +1354,17 @@ def chat():
  {html.escape(c["title"])}
 </a>""" for c in chats)}
     """
-    rendered = f"""
-        {"".join(f"""<div class="msg {m["role"]}">
+    if msgs:
+        rendered = "".join(f"""<div class="msg {m["role"]}">
  <div class="who">
   {"YOU" if m["role"]=="user" else "MINIBOT"}
  </div>
  <div class="bubble">
   {html.escape(m["content"])}
  </div>
-</div>""" for m in msgs)}
-    """
-    rendered = """
+</div>""" for m in msgs)
+    else:
+        rendered = """
         <div class="panel">
          <h2>
           How can I help?
@@ -1209,10 +1402,15 @@ def chat():
           </div>
           <form class="composer" id="chat-form">
            <textarea id="chat-input" maxlength="5000" placeholder="Message MiniBot..." required="" rows="2"></textarea>
+           <button aria-label="Start voice input" aria-pressed="false" class="mic-btn" id="mic-btn" title="Speak to type" type="button">
+            <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="18"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" x2="12" y1="19" y2="22"></line></svg>
+            <span class="mic-label"></span>
+           </button>
            <button class="btn">
             Send
            </button>
           </form>
+          <div aria-live="polite" class="mic-status" id="mic-status" role="status"></div>
           <div class="hint">
            Enter to send · Shift + Enter for a new line
           </div>
@@ -1226,7 +1424,7 @@ def memories(uid):
 
 def generate_reply(message, history, provider):
     facts = memories(session["uid"])
-    context = "\\nUser facts: " + "; ".join(x["fact"] for x in facts) if facts else ""
+    context = "\nUser facts: " + "; ".join(x["fact"] for x in facts) if facts else ""
     system = (
         "You are MiniBot, a helpful and honest personal assistant. "
         "Be concise, practical, and clear. Answer directly. Do not claim actions you did not perform."
@@ -1244,7 +1442,7 @@ def generate_reply(message, history, provider):
                 })
             contents.append({
                 "role": "user",
-                "parts": [{"text": system + "\\n\\n" + message}],
+                "parts": [{"text": system + "\n\n" + message}],
             })
 
             url = (
@@ -1365,8 +1563,8 @@ def generate_reply(message, history, provider):
             "and tasks, and export conversations."
         )
     elif "what do you remember" in text:
-        answer = "I remember:\\n" + (
-            "\\n".join("• " + item["fact"] for item in facts)
+        answer = "I remember:\n" + (
+            "\n".join("• " + item["fact"] for item in facts)
             if facts
             else "Nothing yet. Say 'remember that ...' or add facts on the Memory page."
         )
@@ -1435,7 +1633,7 @@ def history():
    Delete
   </button>
  </form>
-</div>"""or c in rows) or '<p class="muted">No chats yet.</p>'}
+</div>""" for c in rows) or '<p class="muted">No chats yet.</p>'}
         </div>
     """
     return render("History",body)
@@ -1680,7 +1878,7 @@ def settings():
 def export():
     rows=execute("SELECT c.title,m.role,m.content,m.created_at FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=? ORDER BY c.id,m.id",(session["uid"],)).fetchall()
     out=io.StringIO();writer=csv.writer(out);writer.writerow(["Conversation","Role","Message","Created"]);writer.writerows([tuple(r.values()) if isinstance(r, HybridRow) else tuple(r) for r in rows])
-    return Response("\\ufeff"+out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=minibot_conversations.csv"})
+    return Response("\ufeff"+out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=minibot_conversations.csv"})
 
 if __name__=="__main__":
     app.run(debug=(APP_ENV != "production" and os.getenv("FLASK_DEBUG", "0") == "1"), use_reloader=(APP_ENV != "production"))
